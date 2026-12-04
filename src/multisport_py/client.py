@@ -65,6 +65,11 @@ class MultisportClient:
             "code_challenge_method=S256"
         )
 
+        # Drop cookies left from the previous login. Keycloak keeps its SSO session in cookies;
+        # once that session expires (while the cookies stay in the jar), the /auth endpoint no
+        # longer returns the login form and re-login fails with "Could not find login form".
+        self.http_client.cookies.clear()
+
         for attempt in range(3):
             try:
                 # Follow redirects to get to the actual login form URL
@@ -76,7 +81,14 @@ class MultisportClient:
                 # Search for the form action URL in the HTML content
                 match = re.search(r'action="([^"]*login-actions/authenticate[^"]*)"', login_form_html)
                 if not match:
-                    logger.warning("Could not find login action URL in the HTML response. Attempt %d/3", attempt + 1)
+                    logger.warning(
+                        "Could not find login action URL in the HTML response (status %s, final URL %s, "
+                        "body starts: %r). Attempt %d/3",
+                        login_page_response.status_code,
+                        str(login_page_response.url).split("?")[0],
+                        login_form_html[:200],
+                        attempt + 1,
+                    )
                     await asyncio.sleep(2)  # Wait for 2 seconds before retrying
                     continue
 

@@ -179,3 +179,34 @@ async def test_get_card_history(httpx_mock: HTTPXMock, authenticated_client: Mul
 
     assert history == HISTORY_RESPONSE
     await authenticated_client.close()
+
+
+@pytest.mark.asyncio
+async def test_login_clears_stale_session_cookies(httpx_mock: HTTPXMock):
+    """Re-login must not send stale Keycloak SSO cookies (they hide the login form)."""
+    httpx_mock.add_response(
+        method="GET",
+        url=re.compile(r"https://login.emultisport.pl/realms/sso/protocol/openid-connect/auth\?.*"),
+        text=LOGIN_FORM_HTML,
+        status_code=200,
+    )
+    httpx_mock.add_response(
+        method="POST",
+        url=re.compile(r"https://login.emultisport.pl/realms/sso/login-actions/authenticate\?.*"),
+        status_code=302,
+        headers={"Location": "https://app.kartamultisport.pl/#code=mock_auth_code"},
+    )
+    httpx_mock.add_response(
+        method="POST",
+        url="https://login.emultisport.pl/realms/sso/protocol/openid-connect/token",
+        json=TOKEN_RESPONSE_JSON,
+        status_code=200,
+    )
+
+    client = MultisportClient(username="testuser", password="testpassword")
+    client.http_client.cookies.set("KEYCLOAK_SESSION", "stale", domain="login.emultisport.pl")
+    await client.login()
+
+    first_request = httpx_mock.get_requests()[0]
+    assert "cookie" not in first_request.headers
+    await client.close()
