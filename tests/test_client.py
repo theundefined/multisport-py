@@ -388,6 +388,29 @@ async def test_expired_session_logs_in_again(httpx_mock: HTTPXMock, authenticate
 
 
 @pytest.mark.asyncio
+async def test_recovers_after_token_response_without_token(
+    httpx_mock: HTTPXMock, authenticated_client: MultisportClient
+):
+    """One useless answer during the re-login must not leave the client logged out for good."""
+    authenticated_client.refresh_token = "expired"
+    httpx_mock.add_response(url=USERINFO_URL, status_code=401, is_reusable=True)
+    httpx_mock.add_response(method="POST", url=TOKEN_URL, status_code=400, json={"error": "invalid_grant"})
+    httpx_mock.add_response(method="GET", url=AUTH_URL, text=LOGIN_FORM_HTML, is_reusable=True)
+    httpx_mock.add_response(method="POST", url=LOGIN_URL, status_code=302, headers=LOGIN_REDIRECT, is_reusable=True)
+    httpx_mock.add_response(method="POST", url=TOKEN_URL, json={"error": "maintenance"})
+    with pytest.raises(AuthenticationError):
+        await authenticated_client.get_user_info()
+
+    httpx_mock.add_response(method="POST", url=TOKEN_URL, status_code=400, json={"error": "invalid_grant"})
+    httpx_mock.add_response(method="POST", url=TOKEN_URL, json=TOKEN_RESPONSE_JSON)
+    httpx_mock.add_response(
+        url=USERINFO_URL, match_headers={"Authorization": "Bearer mock_access_token"}, json=USER_INFO_RESPONSE
+    )
+    assert await authenticated_client.get_user_info() == USER_INFO_RESPONSE
+    await authenticated_client.close()
+
+
+@pytest.mark.asyncio
 async def test_rejected_password_is_not_resent(httpx_mock: HTTPXMock, authenticated_client: MultisportClient):
     """The automatic re-login must not repeat a password that the server has rejected."""
     httpx_mock.add_response(url=USERINFO_URL, status_code=401, is_reusable=True)

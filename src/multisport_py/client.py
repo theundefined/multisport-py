@@ -195,11 +195,11 @@ class MultisportClient:
             raise AuthenticationError(f"Exchanging the authorization code failed: HTTP {token_response.status_code}.")
         tokens = _parse_tokens(token_response)
 
-        self.access_token = tokens.get("access_token")
-        self.refresh_token = tokens.get("refresh_token")
-
-        if not self.access_token:
+        # Checked before the old token is replaced: without any token the client would never log in again.
+        if not tokens.get("access_token"):
             raise AuthenticationError("Authentication failed: Access token missing.")
+        self.access_token = tokens["access_token"]
+        self.refresh_token = tokens.get("refresh_token")
 
         logger.info("Successfully obtained access and refresh tokens.")
 
