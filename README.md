@@ -22,6 +22,20 @@ To run the example, you will need to:
    python examples/simple_usage.py
    ```
 
+## Errors
+
+The library's exceptions derive from `MultisportError`:
+
+| Exception | Meaning |
+|---|---|
+| `InvalidCredentialsError` | The server rejected the username or password. Don't retry with the same ones: the account may get locked. |
+| `AuthenticationError` | The login could not be completed for another reason. Base class of `InvalidCredentialsError`. |
+| `APIError` | The login server could not be reached, failed or gave an unexpected response. Try again later. |
+
+`get_*` methods refresh the access token, or log in again, when needed. They don't resend a password that the server has
+already rejected; set a new `password` or call `login()`. Other HTTP and network errors in these methods are raised as
+`httpx` exceptions (`httpx.HTTPError`).
+
 ## Development
 
 To set up the development environment:
