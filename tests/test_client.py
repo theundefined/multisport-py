@@ -97,15 +97,15 @@ def authenticated_client() -> MultisportClient:
 
 
 USER_INFO_RESPONSE = {
-    "sub": "d8417d59-393d-7893-acfb-acee0aaec83b",
-    "ms_products": [308896283999],
+    "sub": "00000000-0000-4000-8000-000000000001",
+    "ms_products": [100000000001],
     "name": "Test User",
 }
 
 AUTH_USERS_RESPONSE = {
     "products": [
         {
-            "id": "308896283999",
+            "id": "100000000001",
             "status": "active",
             "holder": {"firstName": "Test", "lastName": "User"},
         }
