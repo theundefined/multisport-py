@@ -4,14 +4,31 @@ import hashlib
 import logging
 import os
 import re
-from typing import Any, Callable, Coroutine, Dict, List, Optional, cast
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple, cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from .exceptions import AuthenticationError, MultisportError
+from .exceptions import APIError, AuthenticationError, InvalidCredentialsError
 
 logger = logging.getLogger(__name__)
+
+LOGIN_FORM_ACTION = re.compile(r'action="([^"]*login-actions/authenticate[^"]*)"')
+
+
+def _is_server_error(response: httpx.Response) -> bool:
+    """Tell whether the response says nothing about the credentials or token sent."""
+    return response.status_code == 429 or response.status_code >= 500
+
+
+def _parse_tokens(response: httpx.Response) -> Dict[str, Any]:
+    try:
+        tokens = response.json()
+    except ValueError as exc:
+        raise APIError("The token endpoint did not return JSON.") from exc
+    if not isinstance(tokens, dict):
+        raise APIError("The token endpoint returned unexpected JSON.")
+    return tokens
 
 
 class MultisportClient:
@@ -32,6 +49,8 @@ class MultisportClient:
         self.password = password
         self.access_token: Optional[str] = None
         self.refresh_token: Optional[str] = None
+        # Credentials rejected by the server; not sent again by the automatic re-login.
+        self._rejected_credentials: Optional[Tuple[str, str]] = None
         self.http_client = httpx.AsyncClient()
         self.code_verifier: str = self._generate_code_verifier()
         self.code_challenge: str = self._generate_code_challenge(self.code_verifier)
@@ -70,88 +89,83 @@ class MultisportClient:
         # longer returns the login form and re-login fails with "Could not find login form".
         self.http_client.cookies.clear()
 
+        login_action_url, login_page_url = await self._get_login_form(login_init_url)
+
+        data = {
+            "username": self.username,
+            "password": self.password,
+            "credentialId": "",
+        }
+
+        # Never retried: the server may have received the password even if no response came back,
+        # and sending a wrong one several times may lock the account.
+        logger.info("Performing login POST request with credentials...")
+        login_response = await self.http_client.post(
+            login_action_url,
+            data=data,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": login_page_url,
+                "Origin": urlparse(login_page_url).scheme + "://" + urlparse(login_page_url).netloc,
+            },
+        )
+
+        # A 302 status is expected on successful login, as it redirects to the next step.
+        status_code = login_response.status_code
+        if status_code != 302:
+            message = f"Authentication failed: Unexpected status code {status_code}."
+            # Keycloak answers wrong credentials with HTTP 200 and the login form again.
+            if status_code == 401 or (status_code == 200 and LOGIN_FORM_ACTION.search(login_response.text)):
+                self._rejected_credentials = (self.username, self.password)
+                raise InvalidCredentialsError(message)
+            if status_code == 200 or _is_server_error(login_response):
+                raise APIError(message)
+            raise AuthenticationError(message)
+
+        redirect_location = login_response.headers.get("Location")
+        if not redirect_location:
+            raise AuthenticationError("Authentication failed: No redirect after login POST.")
+
+        # The address contains the authorization code, so it must not be logged.
+        auth_code = parse_qs(urlparse(redirect_location).fragment).get("code", [""])[0]
+        if not auth_code:
+            raise AuthenticationError("Authentication failed: No authorization code in the redirect after login.")
+
+        logger.info("Successfully obtained authorization code.")
+        return cast(str, auth_code)
+
+    async def _get_login_form(self, login_init_url: str) -> Tuple[str, str]:
+        """Return the login form's action URL and the URL of the page it is on."""
+        error: Optional[Exception] = None
         for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(2)  # Wait for 2 seconds before retrying
             try:
                 # Follow redirects to get to the actual login form URL
-                login_page_response = await self.http_client.get(login_init_url, follow_redirects=True)
-                login_page_response.raise_for_status()
-
-                login_form_html = login_page_response.text
-
-                # Search for the form action URL in the HTML content
-                match = re.search(r'action="([^"]*login-actions/authenticate[^"]*)"', login_form_html)
-                if not match:
-                    logger.warning(
-                        "Could not find login action URL in the HTML response (status %s, final URL %s, "
-                        "body starts: %r). Attempt %d/3",
-                        login_page_response.status_code,
-                        str(login_page_response.url).split("?")[0],
-                        login_form_html[:200],
-                        attempt + 1,
-                    )
-                    await asyncio.sleep(2)  # Wait for 2 seconds before retrying
-                    continue
-
-                login_action_url = match.group(1).replace("&amp;", "&")
-                logger.info(f"Extracted login action URL: {login_action_url}")
-
-                final_login_url = str(login_page_response.url)
-                logger.info(f"Reached final login page URL: {final_login_url}")
-
-                data = {
-                    "username": self.username,
-                    "password": self.password,
-                    "credentialId": "",
-                }
-
-                logger.info("Performing login POST request with credentials...")
-                login_response = await self.http_client.post(
-                    login_action_url,
-                    data=data,
-                    headers={
-                        "Content-Type": "application/x-www-form-urlencoded",
-                        "Referer": final_login_url,
-                        "Origin": urlparse(final_login_url).scheme + "://" + urlparse(final_login_url).netloc,
-                    },
-                )
-
-                # A 302 status is expected on successful login, as it redirects to the next step.
-                if login_response.status_code != 302:
-                    logger.error(
-                        "Login POST failed. Expected status 302, got "
-                        f"{login_response.status_code}. Response: {login_response.text[:200]}"
-                    )
-                    raise AuthenticationError(
-                        f"Authentication failed: Unexpected status code {login_response.status_code}."
-                    )
-
-                redirect_location = login_response.headers.get("Location")
-                if not redirect_location:
-                    logger.error(
-                        "No redirect location found after login POST. "
-                        f"Response status: {login_response.status_code}, "
-                        f"text: {login_response.text[:200]}"
-                    )
-                    raise AuthenticationError("Authentication failed: No redirect after login POST.")
-
-                logger.info(f"Redirect location after login: {redirect_location}")
-
-                parsed_redirect = urlparse(redirect_location)
-                if parsed_redirect.fragment:
-                    fragment_params = parse_qs(parsed_redirect.fragment)
-                    auth_code = fragment_params.get("code", [""])[0]
-                    if auth_code:
-                        logger.info(f"Successfully obtained authorization code (truncated): {auth_code[:8]}...")
-                        return cast(str, auth_code)
-
-                logger.warning("Could not extract authorization code. Attempt %d/3", attempt + 1)
-                await asyncio.sleep(2)  # Wait for 2 seconds before retrying
-
+                response = await self.http_client.get(login_init_url, follow_redirects=True)
             except httpx.RequestError as exc:
-                logger.warning("Request failed during authentication step 1. Attempt %d/3. Error: %s", attempt + 1, exc)
-                await asyncio.sleep(2)  # Wait for 2 seconds before retrying
+                error = exc
+                logger.warning("Could not fetch the login form. Attempt %d/3. Error: %r", attempt + 1, exc)
+                continue
 
-        raise AuthenticationError("Authentication failed after multiple retries.")
+            if response.is_error:
+                raise APIError(f"Could not fetch the login form: HTTP {response.status_code}.")
+
+            # Search for the form action URL in the HTML content
+            match = LOGIN_FORM_ACTION.search(response.text)
+            if match:
+                logger.info("Found the login form.")
+                return match.group(1).replace("&amp;", "&"), str(response.url)
+
+            error = None
+            logger.warning(
+                "Could not find login action URL in the HTML response (status %s, final URL %s). Attempt %d/3",
+                response.status_code,
+                str(response.url).split("?")[0],
+                attempt + 1,
+            )
+
+        raise APIError("Could not fetch the login form after multiple retries.") from error
 
     async def _exchange_code_for_tokens(self, auth_code: str) -> None:
         """Exchanges the authorization code for access and refresh tokens."""
@@ -175,14 +189,16 @@ class MultisportClient:
                 "Origin": urlparse(self.REDIRECT_URI).scheme + "://" + urlparse(self.REDIRECT_URI).netloc,
             },
         )
-        token_response.raise_for_status()
-        tokens = token_response.json()
+        if _is_server_error(token_response):
+            raise APIError(f"Exchanging the authorization code failed: HTTP {token_response.status_code}.")
+        if not token_response.is_success:
+            raise AuthenticationError(f"Exchanging the authorization code failed: HTTP {token_response.status_code}.")
+        tokens = _parse_tokens(token_response)
 
         self.access_token = tokens.get("access_token")
         self.refresh_token = tokens.get("refresh_token")
 
         if not self.access_token:
-            logger.error(f"Access token not found in response: {tokens}")
             raise AuthenticationError("Authentication failed: Access token missing.")
 
         logger.info("Successfully obtained access and refresh tokens.")
@@ -206,21 +222,22 @@ class MultisportClient:
                 data=data,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
-            token_response.raise_for_status()
-            tokens = token_response.json()
-
-            self.access_token = tokens.get("access_token")
-            self.refresh_token = tokens.get("refresh_token")  # Refresh token might also be refreshed
-
-            if not self.access_token:
-                logger.error(f"Access token not found in refresh response: {tokens}")
-                raise AuthenticationError("Token refresh failed: Access token missing.")
-            logger.info("Access token refreshed successfully.")
-        except httpx.HTTPStatusError as exc:
-            logger.error(f"Token refresh failed with status {exc.response.status_code}: {exc.response.text}")
-            raise AuthenticationError("Token refresh failed.") from exc
         except httpx.RequestError as exc:
-            raise MultisportError(f"Network error during token refresh: {exc}") from exc
+            raise APIError(f"Network error during token refresh: {exc!r}") from exc
+
+        if _is_server_error(token_response):
+            # The refresh token may still be good, so don't fall back to logging in with the password.
+            raise APIError(f"Token refresh failed: HTTP {token_response.status_code}.")
+        if not token_response.is_success:
+            raise AuthenticationError(f"Token refresh failed: HTTP {token_response.status_code}.")
+
+        tokens = _parse_tokens(token_response)
+        if not tokens.get("access_token"):
+            raise AuthenticationError("Token refresh failed: Access token missing.")
+        self.access_token = tokens["access_token"]
+        # The server sends a new refresh token only if the old one is no longer to be used.
+        self.refresh_token = tokens.get("refresh_token") or self.refresh_token
+        logger.info("Access token refreshed successfully.")
 
     async def _request_with_retry(
         self, method: Callable[..., Coroutine[Any, Any, httpx.Response]], url: str, **kwargs: Any
@@ -248,6 +265,10 @@ class MultisportClient:
                     await self._refresh_access_token()
                     logger.info("Token refreshed successfully. Retrying request.")
                 except AuthenticationError:
+                    if self._rejected_credentials == (self.username, self.password):
+                        raise InvalidCredentialsError(
+                            "The server has already rejected these credentials. Set a new password or call login()."
+                        ) from None
                     logger.warning("Token refresh failed. Attempting full re-login.")
                     await self.login()
                     logger.info("Re-login successful. Retrying request.")
@@ -262,14 +283,20 @@ class MultisportClient:
             raise  # Re-raise if not a 401
 
     async def login(self):
-        """Perform the full login process."""
+        """
+        Perform the full login process.
+
+        Raises InvalidCredentialsError if the username or password is wrong, and another
+        MultisportError if the login could not be completed for a different reason.
+        """
         logger.info("Starting MultiSport login process...")
         try:
             auth_code = await self._authenticate_step1()
             await self._exchange_code_for_tokens(auth_code)
+            self._rejected_credentials = None
             logger.info("MultiSport login successful.")
         except httpx.RequestError as exc:
-            raise MultisportError(f"An error occurred while requesting MultiSport API: {exc}") from exc
+            raise APIError(f"An error occurred while requesting MultiSport API: {exc!r}") from exc
         except AuthenticationError:
             logger.exception("MultiSport login failed:")
             raise

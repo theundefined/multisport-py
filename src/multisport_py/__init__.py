@@ -7,6 +7,6 @@ except PackageNotFoundError:
     __version__ = "0.0.0-dev"
 
 from .client import MultisportClient
-from .exceptions import APIError, AuthenticationError, MultisportError
+from .exceptions import APIError, AuthenticationError, InvalidCredentialsError, MultisportError
 
-__all__ = ["MultisportClient", "MultisportError", "AuthenticationError", "APIError"]
+__all__ = ["MultisportClient", "MultisportError", "AuthenticationError", "InvalidCredentialsError", "APIError"]
